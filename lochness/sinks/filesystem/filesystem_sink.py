@@ -40,11 +40,23 @@ RSYNC_PROCESS_TIMEOUT_S = 60 * 60
 #   255 remote shell (ssh) failed
 RSYNC_UNREACHABLE_EXIT_CODES = {5, 10, 12, 30, 35, 255}
 
-# Succeeds when `$1` is a writable directory, or does not exist yet but its
-# parent is writable (rsync --mkpath / mkdir will create it).
-_WRITABLE_DIR_SCRIPT = (
-    'if [ -e "$1" ]; then [ -d "$1" ] && [ -w "$1" ]; '
-    'else [ -w "$(dirname "$1")" ]; fi'
+# Health probe run (locally, or over SSH) against a sink's base directory.
+# It checks reachability only: the directory exists and can be traversed, or
+# does not exist yet but its parent does (rsync --mkpath / mkdir create it).
+# It deliberately does NOT require the base directory to be writable: pushes
+# write into project subdirectories below it, which can have different owners
+# (e.g. a base owned by another user, with drwxr-x--- for the group). Write
+# permission problems surface per file as ordinary rsync failures instead.
+# Exits _PROBE_FAILED_EXIT_CODE with the reason on stderr; any other non-zero
+# code comes from sh or ssh themselves.
+_PROBE_FAILED_EXIT_CODE = 3
+_REACHABLE_DIR_SCRIPT = (
+    'if [ -e "$1" ]; then '
+    '[ -d "$1" ] || { echo "exists but is not a directory" >&2; exit 3; }; '
+    '[ -x "$1" ] || { echo "directory cannot be traversed (no search permission)" >&2; exit 3; }; '
+    'else '
+    '[ -d "$(dirname "$1")" ] || { echo "neither the directory nor its parent exists" >&2; exit 3; }; '
+    'fi'
 )
 
 
@@ -191,7 +203,7 @@ class FilesystemSink(DataSinkI):
 
     def check_health(self, config_file: Path) -> Tuple[bool, str]:
         """
-        Check that the destination is reachable and writable.
+        Check that the destination is reachable.
 
         Remote sinks are probed over SSH with the same options rsync uses;
         local sinks are probed in a subprocess, so a stalled network mount
@@ -204,7 +216,7 @@ class FilesystemSink(DataSinkI):
 
         if info.is_remote:
             remote_command = (
-                f"sh -c {shlex.quote(_WRITABLE_DIR_SCRIPT)} "
+                f"sh -c {shlex.quote(_REACHABLE_DIR_SCRIPT)} "
                 f"sh {shlex.quote(info.destination_path)}"
             )
             command = build_ssh_options(info.ssh_key_path, info.ssh_port) + [
@@ -213,7 +225,7 @@ class FilesystemSink(DataSinkI):
             ]
             target = f"{info.ssh_user}@{info.ssh_host}:{info.destination_path}"
         else:
-            command = ["sh", "-c", _WRITABLE_DIR_SCRIPT, "sh", info.destination_path]
+            command = ["sh", "-c", _REACHABLE_DIR_SCRIPT, "sh", info.destination_path]
             target = info.destination_path
 
         try:
@@ -238,8 +250,11 @@ class FilesystemSink(DataSinkI):
         if info.is_remote and result.returncode == 255:
             return False, f"SSH to {target} failed: {result.stderr.strip()}"
 
+        if result.returncode == _PROBE_FAILED_EXIT_CODE:
+            return False, f"Destination {target}: {result.stderr.strip()}"
+
         return False, (
-            f"Destination {target} is not a writable directory "
+            f"Health check of {target} failed "
             f"(exit code {result.returncode}): {result.stderr.strip()}"
         )
 
