@@ -13,6 +13,10 @@ The data push process:
 4. Records successful pushes in the data_pushes table
 5. Logs all operations for audit trail
 
+Unreachable sinks are skipped, not fatal: their files stay pending and are
+pushed on a later run (from the local copy or from another data sink). The
+task fails, after finishing every other sink, if any file was left unpushed.
+
 Parameters:
     - project_id: Project ID to push data for (required)
     - site_id: Site ID to push data for (required)
@@ -39,8 +43,13 @@ default_args = {
     "start_date": datetime.datetime(2025, 12, 19),
     "email_on_failure": True,
     "email_on_retry": False,
+    # push_data.py exits non-zero only after pushing to every reachable sink,
+    # when some files are left pending (e.g. a sink host is down). Back off
+    # so a retry gives a transient outage time to clear.
     "retries": 3,
-    "retry_delay": datetime.timedelta(minutes=1),
+    "retry_delay": datetime.timedelta(minutes=15),
+    "retry_exponential_backoff": True,
+    "max_retry_delay": datetime.timedelta(hours=2),
     "execution_timeout": datetime.timedelta(minutes=60),
 }
 

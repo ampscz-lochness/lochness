@@ -4,27 +4,53 @@ Azure Blob Storage API interactions.
 
 import logging
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
-from azure.core.exceptions import AzureError
+from azure.core.exceptions import (
+    AzureError,
+    HttpResponseError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
 from azure.storage.blob import BlobServiceClient
 
 logger = logging.getLogger(__name__)
 
 
-def get_blob_service_client(connection_string: str) -> BlobServiceClient:
+def is_azure_transport_error(error: BaseException) -> bool:
+    """
+    Whether an error means the storage account could not be reached.
+
+    ServiceRequestError: the request could not be sent (DNS, connect timeout).
+    ServiceResponseError: the connection broke before a full response.
+    A service that keeps answering 5xx is treated the same. Errors such as
+    authentication failures or a missing blob are not transport errors.
+    """
+    if isinstance(error, (ServiceRequestError, ServiceResponseError)):
+        return True
+    if isinstance(error, HttpResponseError):
+        return (error.status_code or 0) >= 500
+    return False
+
+
+def get_blob_service_client(
+    connection_string: str,
+    **client_kwargs: Any,
+) -> BlobServiceClient:
     """
     Create a BlobServiceClient using the provided connection string.
 
     Args:
         connection_string (str): The Azure Blob Storage connection string.
+        **client_kwargs: Client options passed to the SDK, e.g.
+            connection_timeout or retry_total.
 
     Returns:
         BlobServiceClient: An instance of BlobServiceClient.
     """
     try:
         blob_service_client = BlobServiceClient.from_connection_string(
-            connection_string
+            connection_string, **client_kwargs
         )
         return blob_service_client
     except AzureError as e:
@@ -45,12 +71,19 @@ def check_if_container_exists(
 
     Returns:
         bool: True if the container exists, False otherwise.
+
+    Raises:
+        AzureError: If the storage account cannot be reached, so callers do
+            not mistake an outage for a missing container.
     """
     try:
         blob_service_client = get_blob_service_client(connection_string)
         container_client = blob_service_client.get_container_client(container_name)
         return container_client.exists()
     except AzureError as e:
+        if is_azure_transport_error(e):
+            logger.error(f"Azure Blob Storage unreachable checking container: {e}")
+            raise
         logger.error(f"Azure error checking if container exists: {e}")
         return False
 

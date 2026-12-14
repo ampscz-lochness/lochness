@@ -6,7 +6,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from lochness.helpers import hash as hash_helper
 from lochness.helpers.timer import Timer
@@ -14,9 +14,17 @@ from lochness.models.data_push import DataPush
 from lochness.models.keystore import KeyStore
 from lochness.models.logs import Logs
 from lochness.sinks.azure_blob_storage import api as azure_api
-from lochness.sinks.data_sink_i import DataSinkI
+from lochness.sinks.data_sink_i import DataSinkI, SinkUnreachableError
 
 logger = logging.getLogger(__name__)
+
+# Health check client options: fail in seconds, without the SDK's default
+# retries (3, with 15s+ exponential backoff).
+AZURE_HEALTH_CHECK_CLIENT_OPTIONS: Dict[str, Any] = {
+    "connection_timeout": 15,
+    "read_timeout": 30,
+    "retry_total": 0,
+}
 
 
 class AzureBlobSink(DataSinkI):
@@ -27,25 +35,17 @@ class AzureBlobSink(DataSinkI):
     to push data to an Azure Blob Storage account.
     """
 
-    def push(
-        self,
-        file_to_push: Path,
-        push_metadata: Dict[str, str],
-        config_file: Path,
-    ) -> DataPush:
+    def _get_connection_info(self, config_file: Path) -> Tuple[str, str]:
         """
-        Pushes data to the Azure Blob Storage sink.
-
-        Args:
-            file_to_push (Path): The path to the file to be pushed.
-            push_metadata (Dict[str, str]): Metadata associated with the push.
-            data_sink (DataSink): The DataSink object containing Azure Blob Storage configuration.
-            config_file (str): Path to the configuration file.
+        Read the container from the sink metadata and the connection string
+        from the keystore.
 
         Returns:
-            DataPush: An instance of DataPush if successful, None otherwise.
-        """
+            Tuple[str, str]: (connection_string, container_name)
 
+        Raises:
+            ValueError: If the configuration or credentials are incomplete.
+        """
         azure_metadata = self.data_sink.data_sink_metadata
         container_name: Optional[str] = azure_metadata.get("container_name")
         keystore_name: Optional[str] = azure_metadata.get("keystore_name")
@@ -75,18 +75,91 @@ class AzureBlobSink(DataSinkI):
         keystore_value: Dict[str, Any] = json.loads(keystore_data.key_value)
         connection_string: Optional[str] = keystore_value.get("connection_string", None)
 
-        if not all([connection_string]):
+        if not connection_string:
             logger.error(
                 f"Missing Azure Blob Storage credentials (connection_string) "
                 f"for keystore {keystore_name} in project {self.data_sink.project_id}"
             )
             raise ValueError("Incomplete Azure Blob Storage credentials.")
 
-        # Check if Container exists
-        container_exists = azure_api.check_if_container_exists(
-            connection_string=connection_string,  # type: ignore
-            container_name=container_name,  # type: ignore
-        )
+        return connection_string, container_name  # type: ignore
+
+    def endpoint_key(self, config_file: Path) -> str:
+        """
+        Identify the storage account and container this sink writes to.
+
+        Uses the account's hostname only, never the connection string, so no
+        credential ends up in logs.
+        """
+        try:
+            connection_string, container_name = self._get_connection_info(
+                config_file
+            )
+            hostname = azure_api.get_blob_service_client(
+                connection_string
+            ).primary_hostname
+        except Exception:  # pylint: disable=broad-except
+            return super().endpoint_key(config_file)
+        return f"azure_blob:{hostname}/{container_name}"
+
+    def check_health(self, config_file: Path) -> Tuple[bool, str]:
+        """Check that the storage account answers and the container exists."""
+        try:
+            connection_string, container_name = self._get_connection_info(
+                config_file
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            return False, f"Sink configuration error: {e}"
+
+        try:
+            client = azure_api.get_blob_service_client(
+                connection_string, **AZURE_HEALTH_CHECK_CLIENT_OPTIONS
+            )
+            target = f"{client.primary_hostname} (container {container_name})"
+            if client.get_container_client(container_name).exists():
+                return True, ""
+            return False, f"Container does not exist on {target}"
+        except Exception as e:  # pylint: disable=broad-except
+            if azure_api.is_azure_transport_error(e):
+                return False, f"Azure Blob Storage is unreachable: {e}"
+            return False, f"Azure Blob Storage refused the health check: {e}"
+
+    def push(
+        self,
+        file_to_push: Path,
+        push_metadata: Dict[str, str],
+        config_file: Path,
+    ) -> DataPush:
+        """
+        Pushes data to the Azure Blob Storage sink.
+
+        Args:
+            file_to_push (Path): The path to the file to be pushed.
+            push_metadata (Dict[str, str]): Metadata associated with the push.
+            config_file (str): Path to the configuration file.
+
+        Returns:
+            DataPush: An instance of DataPush if successful, None otherwise.
+
+        Raises:
+            SinkUnreachableError: If the storage account cannot be reached.
+        """
+        connection_string, container_name = self._get_connection_info(config_file)
+
+        # Check if Container exists. An unreachable account raises instead of
+        # looking like a missing container.
+        try:
+            container_exists = azure_api.check_if_container_exists(
+                connection_string=connection_string,
+                container_name=container_name,
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            if azure_api.is_azure_transport_error(e):
+                raise SinkUnreachableError(
+                    f"Azure Blob Storage is unreachable for sink "
+                    f"{self.data_sink.data_sink_name}: {e}"
+                ) from e
+            raise
 
         if not container_exists:
             logger.error(
@@ -132,6 +205,7 @@ class AzureBlobSink(DataSinkI):
                     metadata=azure_metadata,
                 )
         except Exception as e:  # pylint: disable=broad-except
+            unreachable = azure_api.is_azure_transport_error(e)
             log_message = (
                 f"Failed to push file {file_to_push} to Azure Blob Storage: {e}"
             )
@@ -146,9 +220,12 @@ class AzureBlobSink(DataSinkI):
                     "data_sink_name": self.data_sink.data_sink_name,
                     "project_id": self.data_sink.project_id,
                     "site_id": self.data_sink.site_id,
-                    "file_path": file_to_push,
+                    "file_path": str(file_to_push),
+                    "sink_unreachable": unreachable,
                 },
             ).insert(config_file)
+            if unreachable:
+                raise SinkUnreachableError(log_message) from e
             raise e
 
         data_push = DataPush(
@@ -193,40 +270,7 @@ class AzureBlobSink(DataSinkI):
             logger.error(error_msg)
             raise ValueError(error_msg)
 
-        azure_metadata = self.data_sink.data_sink_metadata
-        container_name: Optional[str] = azure_metadata.get("container_name")
-        keystore_name: Optional[str] = azure_metadata.get("keystore_name")
-
-        if not all([container_name, keystore_name]):
-            logger.error(
-                f"Missing Azure Blob Storage configuration (container_name, or "
-                f"keystore_name) for sink {self.data_sink.data_sink_name}"
-            )
-            raise ValueError("Incomplete Azure Blob Storage configuration.")
-
-        # Retrieve Azure Blob Storage credentials from the keystore
-        keystore_data = KeyStore.retrieve_keystore(
-            key_name=keystore_name,  # type: ignore
-            project_id=self.data_sink.project_id,
-            config_file=config_file,
-        )
-
-        if not keystore_data:
-            logger.error(
-                f"Failed to retrieve keystore data for {keystore_name} "
-                f"in project {self.data_sink.project_id}"
-            )
-            raise ValueError("Keystore data not found for the specified keystore name.")
-
-        keystore_value: Dict[str, Any] = json.loads(keystore_data.key_value)
-        connection_string: Optional[str] = keystore_value.get("connection_string", None)
-
-        if not connection_string:
-            logger.error(
-                f"Missing Azure Blob Storage connection_string "
-                f"for keystore {keystore_name} in project {self.data_sink.project_id}"
-            )
-            raise ValueError("Incomplete Azure Blob Storage credentials.")
+        connection_string, container_name = self._get_connection_info(config_file)
 
         # Extract object name from push metadata
         object_name: Optional[str] = data_push.push_metadata.get("object_name")
@@ -252,6 +296,7 @@ class AzureBlobSink(DataSinkI):
             return destination_path
 
         except Exception as e:  # pylint: disable=broad-except
+            unreachable = azure_api.is_azure_transport_error(e)
             log_message = (
                 f"Failed to pull file from Azure Blob Storage "
                 f"(container: {container_name}, blob: {object_name}): {e}"
@@ -267,6 +312,9 @@ class AzureBlobSink(DataSinkI):
                     "project_id": self.data_sink.project_id,
                     "site_id": self.data_sink.site_id,
                     "destination_path": str(destination_path),
+                    "sink_unreachable": unreachable,
                 },
             ).insert(config_file)
+            if unreachable:
+                raise SinkUnreachableError(log_message) from e
             raise e
