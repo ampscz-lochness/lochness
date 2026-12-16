@@ -28,13 +28,17 @@ def extract_audio_from_activities(
     activity_dicts: List[Dict[str, Any]],
     audio_data_root: Path,
     audio_file_name_template: str,
+    skip_audio: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Path]]:
     """
     Separate out audio data from the content pulled from MindLAMP API.
 
+    If skip_audio is True, audio URLs are still replaced by placeholders but
+    no audio files are written.
+
     Returns a tuple containing:
     - List of activity dictionaries with audio URLs replaced by placeholders
-    - List of Paths to the saved audio files
+    - List of Paths to the saved audio files (empty if skip_audio is True)
     """
     activity_dicts_wo_sound = []
     num = 0
@@ -57,6 +61,10 @@ def extract_audio_from_activities(
                 if audio_dt
                 else f"TIME_{num}_audio.mp3"
             )
+            if skip_audio:
+                num += 1
+                activity_dicts_wo_sound.append(activity_events_dicts)
+                continue
             try:
                 decode_bytes = base64.b64decode(audio.split(",")[1])
                 # Generate a unique audio file name for each audio event
@@ -213,6 +221,7 @@ def fetch_subject_data_for_date(
     datetime_dt: datetime,
     config_file: Path,
     subject_mindlamp_data_root: Path,
+    skip_audio: bool = False,
 ) -> List[DataPull]:
     """
     Fetch data for a subject from MindLAMP for a specific date.
@@ -226,6 +235,7 @@ def fetch_subject_data_for_date(
         datetime_dt (datetime): The date for which to fetch data.
         config_file (Path): Path to the configuration file.
         subject_mindlamp_data_root (Path): Path to the directory where subject data will be saved.
+        skip_audio (bool): If True, do not save audio journal files.
 
     Returns:
         List[DataPull]: A list of data pulls for the subject.
@@ -300,12 +310,16 @@ def fetch_subject_data_for_date(
 
     if activity_events:
         # get audio data from activity events
-        logger.debug(f"Processing audio data for {identifier}...")
+        if skip_audio:
+            logger.debug(f"Skipping audio data for {identifier}...")
+        else:
+            logger.debug(f"Processing audio data for {identifier}...")
         audio_file_name_template = f"{mindlamp_id}_{subject_id}_activity_{date_str}"
         activity_dicts_wo_sound, audio_file_paths = extract_audio_from_activities(
             activity_dicts=activity_events,
             audio_data_root=subject_mindlamp_data_root,
             audio_file_name_template=audio_file_name_template,
+            skip_audio=skip_audio,
         )
         activity_events = activity_dicts_wo_sound
 
@@ -474,6 +488,7 @@ def pull_subject_data(
     force_start_date: Optional[datetime],
     force_end_date: Optional[datetime],
     config_file: Path,
+    skip_audio: bool = False,
 ) -> List[DataPull]:
     """
     Fetch data for a subject from MindLAMP.
@@ -486,6 +501,7 @@ def pull_subject_data(
         force_start_date (Optional[datetime]): Start date for forced redownload.
         force_end_date (Optional[datetime]): End date for forced redownload.
         config_file (Path): Path to the configuration file.
+        skip_audio (bool): If True, do not save audio journal files.
 
     Returns:
         List[DataPull]: A list of data pulls for the subject.
@@ -514,6 +530,7 @@ def pull_subject_data(
             datetime_dt=date_dt,
             config_file=config_file,
             subject_mindlamp_data_root=subject_mindlamp_data_root,
+            skip_audio=skip_audio,
         )
         data_pulls.extend(pulls)
 

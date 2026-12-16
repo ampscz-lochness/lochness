@@ -24,6 +24,7 @@ Parameters:
     - force_end_date: End date for force redownload
     - days_to_pull: Number of days to pull (alternative to date range)
     - days_to_redownload: Number of days to redownload
+    - skip_audio: Do not save audio journal files (default: False)
 """
 
 from __future__ import annotations
@@ -151,6 +152,15 @@ with DAG(
                 ),
                 title="Days to Redownload",
             ),
+            "skip_audio": Param(
+                default=False,
+                type="boolean",
+                description=(
+                    "Do not save audio journal files. Activity and sensor data are "
+                    "still pulled, with audio URLs replaced by placeholders."
+                ),
+                title="Skip Audio",
+            ),
         }
     ),
 ) as dag:
@@ -183,6 +193,7 @@ echo "Force Start Date: {{ params.force_start_date or 'AUTO' }}"
 echo "Force End Date: {{ params.force_end_date or 'AUTO' }}"
 echo "Days to Pull: {{ params.days_to_pull }}"
 echo "Days to Redownload: {{ params.days_to_redownload }}"
+echo "Skip Audio: {{ params.skip_audio }}"
 echo "=================================="''',
         cwd="{{ var.value['LOCHNESS_REPO_ROOT'] }}",
     )
@@ -201,7 +212,8 @@ echo "=================================="''',
             "{% if params.force_start_date %} --force-start-date {{ params.force_start_date }}{% endif %} "
             "{% if params.force_end_date %} --force-end-date {{ params.force_end_date }}{% endif %} "
             "{% if params.days_to_pull %} --days-to-pull {{ params.days_to_pull }}{% endif %} "
-            "{% if params.days_to_redownload %} --days-to-redownload {{ params.days_to_redownload }}{% endif %}"
+            "{% if params.days_to_redownload %} --days-to-redownload {{ params.days_to_redownload }}{% endif %} "
+            "{% if params.skip_audio %} --skip-audio{% endif %}"
         ),
         cwd="{{ var.value['LOCHNESS_REPO_ROOT'] }}",
         outlets=[mindlamp_data_asset],

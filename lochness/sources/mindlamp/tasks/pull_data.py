@@ -172,6 +172,7 @@ def pull_all_data(
     jobs: int = 1,
     stall_timeout_minutes: float = DEFAULT_STALL_TIMEOUT_MINUTES,
     max_stuck_downloads: Optional[int] = None,
+    skip_audio: bool = False,
 ):
     """
     Main function to pull data for all active MindLAMP data sources and subjects.
@@ -186,6 +187,9 @@ def pull_all_data(
     MindLAMPPullIncompleteError at the end. Once `max_stuck_downloads`
     abandoned downloads (default: 2 * jobs) are still stuck, the pull aborts
     with DownloadsStalledError.
+
+    If skip_audio is True, audio journal files are not saved (audio URLs in the
+    activity JSON are still replaced with placeholders).
     """
     if max_stuck_downloads is None:
         max_stuck_downloads = 2 * jobs
@@ -207,6 +211,7 @@ def pull_all_data(
         project_id=project_id,
         site_id=site_id,
         data_source_name=None,
+        extra={"skip_audio": skip_audio},
     )
 
     active_mindlamp_data_sources = MindLAMPDataSource.get_all_mindlamp_data_sources(
@@ -358,6 +363,7 @@ def pull_all_data(
                 datetime_dt=task.date_dt,
                 config_file=config_file,
                 subject_mindlamp_data_root=task.data_root,
+                skip_audio=skip_audio,
             )
 
         try:
@@ -533,6 +539,14 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--skip-audio",
+        action="store_true",
+        help=(
+            "Do not save audio journal files. Activity and sensor data are still "
+            "pulled, with audio URLs replaced by placeholders."
+        ),
+    )
+    parser.add_argument(
         "-d",
         "--days-to-pull",
         type=int,
@@ -620,6 +634,9 @@ if __name__ == "__main__":
         ]
         logger.info(f"Filtering to subjects: {', '.join(subject_ids)}")
 
+    if args.skip_audio:
+        logger.info("Skipping audio journal downloads (--skip-audio).")
+
     # Validation logic for date/days arguments
     date_range_partially_provided = (
         args.start_date is not None or args.end_date is not None
@@ -690,6 +707,7 @@ if __name__ == "__main__":
             force_end_date=force_end_date,
             stall_timeout_minutes=args.stall_timeout,
             max_stuck_downloads=args.max_stuck_downloads,
+            skip_audio=args.skip_audio,
         )
     except (DownloadsStalledError, MindLAMPPullIncompleteError):
         # Already logged. Stuck worker threads cannot be interrupted, so exit
