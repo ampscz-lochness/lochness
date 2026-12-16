@@ -25,12 +25,9 @@ except ValueError:
 import argparse
 import logging
 import os
-import threading
-import time
 from collections import Counter, defaultdict
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
 from rich.logging import RichHandler
@@ -39,6 +36,12 @@ from lochness.helpers import logs, utils
 from lochness.models.logs import Logs
 from lochness.models.subjects import Subject
 from lochness.sources.mindlamp import utils as mindlamp_utils
+from lochness.sources.mindlamp.download_scheduler import (
+    DownloadScheduler,
+    DownloadsStalledError,
+    DownloadTask,
+    TaskAbandoned,
+)
 from lochness.sources.mindlamp.models.data_source import MindLAMPDataSource
 
 MODULE_NAME = "lochness.sources.mindlamp.tasks.pull_data"
@@ -55,36 +58,15 @@ logging.basicConfig(**logargs)
 STALL_POLL_INTERVAL_SECONDS = 60
 DEFAULT_STALL_TIMEOUT_MINUTES = 30
 
-TaskKey = Tuple[str, datetime]
 
-
-class MindLAMPPullStalledError(RuntimeError):
+class MindLAMPPullIncompleteError(RuntimeError):
     """
-    Raised when no subject-date download completes within the stall timeout.
+    Raised at the end of a pull in which one or more subjects were quarantined.
 
-    The worker threads are usually blocked in an uninterruptible filesystem
-    call (e.g. a hung CIFS/NFS mount) and cannot be cancelled or joined, so
-    the caller must exit the process without waiting for them (os._exit).
+    Their stuck downloads may still be blocked in an uninterruptible
+    filesystem call, so the caller must exit the process without waiting for
+    them (os._exit).
     """
-
-
-def _run_tracked(
-    in_flight: Dict[TaskKey, float],
-    lock: threading.Lock,
-    key: TaskKey,
-    fn: Callable[..., List[Any]],
-    **kwargs: Any,
-) -> List[Any]:
-    """
-    Run fn(**kwargs), recording its start time in `in_flight` while it runs.
-    """
-    with lock:
-        in_flight[key] = time.monotonic()
-    try:
-        return fn(**kwargs)
-    finally:
-        with lock:
-            in_flight.pop(key, None)
 
 
 def log_event(
@@ -140,6 +122,44 @@ def log_event(
     ).insert(config_file)
 
 
+def _log_abandoned(
+    config_file: Path,
+    mindlamp_data_source: MindLAMPDataSource,
+    event: TaskAbandoned,
+) -> None:
+    """Log a download abandoned for running past the stall timeout."""
+    task = event.task
+    message = (
+        f"Download for subject {task.subject_id} on {task.date_dt.date()} has "
+        f"been running for {event.running_seconds / 60:.0f} minutes (data root: "
+        f"{task.data_root}). The worker is likely blocked on the filesystem; "
+        "abandoning it."
+    )
+    if event.newly_quarantined:
+        message += (
+            f" Quarantining {task.subject_id} for this run: skipping its "
+            f"{len(event.skipped)} remaining date(s)."
+        )
+    logger.error(message)
+    log_event(
+        config_file=config_file,
+        log_level="ERROR",
+        event="mindlamp_data_pull_date_abandoned",
+        message=message,
+        project_id=mindlamp_data_source.project_id,
+        site_id=mindlamp_data_source.site_id,
+        data_source_name=mindlamp_data_source.data_source_name,
+        subject_id=task.subject_id,
+        extra={
+            "data_date_utc": str(task.date_dt.date()),
+            "running_seconds": round(event.running_seconds),
+            "data_root": str(task.data_root),
+            "newly_quarantined": event.newly_quarantined,
+            "skipped_dates_utc": [str(t.date_dt.date()) for t in event.skipped],
+        },
+    )
+
+
 def pull_all_data(
     config_file: Path,
     start_date: datetime,
@@ -151,18 +171,34 @@ def pull_all_data(
     subject_ids: Optional[List[str]] = None,
     jobs: int = 1,
     stall_timeout_minutes: float = DEFAULT_STALL_TIMEOUT_MINUTES,
+    max_stuck_downloads: Optional[int] = None,
 ):
     """
     Main function to pull data for all active MindLAMP data sources and subjects.
 
     If subject_ids is provided, only those subjects are pulled.
-    Up to `jobs` subject-dates are downloaded in parallel.
+    Up to `jobs` subject-dates are downloaded in parallel, spread across
+    subjects.
 
-    Any subject-date still running after `stall_timeout_minutes` is logged as an
-    error. If no subject-date completes for `stall_timeout_minutes`, the pull is
-    aborted with MindLAMPPullStalledError.
+    A subject-date still running after `stall_timeout_minutes` is abandoned and
+    its subject quarantined: the subject's remaining dates are skipped and the
+    pull carries on with other subjects, then raises
+    MindLAMPPullIncompleteError at the end. Once `max_stuck_downloads`
+    abandoned downloads (default: 2 * jobs) are still stuck, the pull aborts
+    with DownloadsStalledError.
     """
-    stall_timeout_seconds = stall_timeout_minutes * 60
+    if max_stuck_downloads is None:
+        max_stuck_downloads = 2 * jobs
+    # One scheduler for the whole pull, so stuck threads left behind by one
+    # data source still count against the limit for the next.
+    scheduler = DownloadScheduler(
+        jobs=jobs,
+        stall_timeout_seconds=stall_timeout_minutes * 60,
+        max_stuck_downloads=max_stuck_downloads,
+        poll_interval_seconds=STALL_POLL_INTERVAL_SECONDS,
+    )
+    # (data source name, subject ID) of each quarantined subject.
+    quarantined: List[Tuple[str, str]] = []
     log_event(
         config_file=config_file,
         log_level="INFO",
@@ -277,7 +313,7 @@ def pull_all_data(
         # Plan the (subject, date) downloads, then run them across `jobs` workers.
         # Data sources are processed one at a time, since LAMP.connect() sets
         # module-level clients and data sources may use different credentials.
-        download_tasks: List[Tuple[str, str, Path, datetime]] = []
+        download_tasks: List[DownloadTask] = []
         for subject in subjects_in_db:
             download_plan = mindlamp_utils.get_subject_dates_to_download(
                 mindlamp_data_source=mindlamp_data_source,
@@ -294,7 +330,12 @@ def pull_all_data(
             mindlamp_id, subject_mindlamp_data_root, dates_to_download = download_plan
             for date_dt in dates_to_download:
                 download_tasks.append(
-                    (subject.subject_id, mindlamp_id, subject_mindlamp_data_root, date_dt)
+                    DownloadTask(
+                        subject_id=subject.subject_id,
+                        mindlamp_id=mindlamp_id,
+                        data_root=subject_mindlamp_data_root,
+                        date_dt=date_dt,
+                    )
                 )
 
         logger.info(
@@ -303,187 +344,95 @@ def pull_all_data(
         )
 
         remaining_dates_per_subject: Dict[str, int] = Counter(
-            task[0] for task in download_tasks
+            task.subject_id for task in download_tasks
         )
         pulls_per_subject: Dict[str, int] = defaultdict(int)
 
-        # Start times of the subject-dates currently being downloaded, so the
-        # main thread can tell when a worker is stuck (e.g. on a hung mount).
-        in_flight: Dict[TaskKey, float] = {}
-        in_flight_lock = threading.Lock()
-        reported_slow: Set[TaskKey] = set()
-        task_data_roots: Dict[TaskKey, Path] = {
-            (task[0], task[3]): task[2] for task in download_tasks
-        }
+        def run_task(
+            task: DownloadTask, data_source: MindLAMPDataSource = mindlamp_data_source
+        ) -> List[Any]:
+            return mindlamp_utils.fetch_subject_data_for_date(
+                mindlamp_data_source=data_source,
+                subject_id=task.subject_id,
+                mindlamp_id=task.mindlamp_id,
+                datetime_dt=task.date_dt,
+                config_file=config_file,
+                subject_mindlamp_data_root=task.data_root,
+            )
 
-        # Not a `with` block: shutdown(wait=True) would block forever if a
-        # worker is stuck in an uninterruptible filesystem call.
-        executor = ThreadPoolExecutor(max_workers=jobs)
         try:
-            futures: Dict[Future[List[Any]], TaskKey] = {
-                executor.submit(
-                    _run_tracked,
-                    in_flight,
-                    in_flight_lock,
-                    (subject_id, date_dt),
-                    mindlamp_utils.fetch_subject_data_for_date,
-                    mindlamp_data_source=mindlamp_data_source,
-                    subject_id=subject_id,
-                    mindlamp_id=mindlamp_id,
-                    datetime_dt=date_dt,
-                    config_file=config_file,
-                    subject_mindlamp_data_root=subject_mindlamp_data_root,
-                ): (subject_id, date_dt)
-                for (
-                    subject_id,
-                    mindlamp_id,
-                    subject_mindlamp_data_root,
-                    date_dt,
-                ) in download_tasks
-            }
-
-            pending: Set[Future[List[Any]]] = set(futures)
-            last_progress = time.monotonic()
-            while pending:
-                done, pending = wait(
-                    pending,
-                    timeout=min(STALL_POLL_INTERVAL_SECONDS, stall_timeout_seconds),
-                    return_when=FIRST_COMPLETED,
-                )
-                if done:
-                    last_progress = time.monotonic()
-
-                for future in done:
-                    subject_id, date_dt = futures[future]
-                    try:
-                        num_new_pulls = len(future.result())
-                        pulls_per_subject[subject_id] += num_new_pulls
-                        total_data_pulls += num_new_pulls
-                    except Exception as e:  # pylint: disable=broad-except
-                        logger.error(
-                            f"Failed to fetch data for subject {subject_id} on "
-                            f"{date_dt.date()}: {e}"
+            for event in scheduler.run(
+                download_tasks,
+                run_task=run_task,
+                label=mindlamp_data_source.data_source_name,
+            ):
+                if isinstance(event, TaskAbandoned):
+                    if event.newly_quarantined:
+                        quarantined.append(
+                            (mindlamp_data_source.data_source_name, event.task.subject_id)
                         )
-                        log_event(
-                            config_file=config_file,
-                            log_level="ERROR",
-                            event="mindlamp_data_pull_date_failed",
-                            message=(
-                                f"Failed to fetch data for subject {subject_id} on "
-                                f"{date_dt.date()}: {e}"
-                            ),
-                            project_id=mindlamp_data_source.project_id,
-                            site_id=mindlamp_data_source.site_id,
-                            data_source_name=mindlamp_data_source.data_source_name,
-                            subject_id=subject_id,
-                            extra={"data_date_utc": str(date_dt.date())},
-                        )
+                    _log_abandoned(config_file, mindlamp_data_source, event)
+                    continue
 
-                    remaining_dates_per_subject[subject_id] -= 1
-                    if remaining_dates_per_subject[subject_id] > 0:
-                        continue
-
-                    num_pulls = pulls_per_subject[subject_id]
-                    if num_pulls:
-                        logger.info(
-                            f"Fetched {num_pulls} data pulls for subject {subject_id} "
-                            f"in project {mindlamp_data_source.project_id} and site "
-                            f"{mindlamp_data_source.site_id}."
-                        )
-                        log_event(
-                            config_file=config_file,
-                            log_level="INFO",
-                            event="mindlamp_data_pull_subject_complete",
-                            message=(
-                                f"Fetched {num_pulls} data pulls for subject "
-                                f"{subject_id} in project {mindlamp_data_source.project_id} "
-                                f"and site {mindlamp_data_source.site_id}."
-                            ),
-                            project_id=mindlamp_data_source.project_id,
-                            site_id=mindlamp_data_source.site_id,
-                            data_source_name=mindlamp_data_source.data_source_name,
-                            subject_id=subject_id,
-                        )
-
-                if not pending:
-                    break
-
-                now = time.monotonic()
-                with in_flight_lock:
-                    running = dict(in_flight)
-
-                # Report each subject-date once when it exceeds the timeout.
-                for key, started in running.items():
-                    if key in reported_slow or now - started < stall_timeout_seconds:
-                        continue
-                    reported_slow.add(key)
-                    slow_subject_id, slow_date_dt = key
+                task = event.task
+                subject_id = task.subject_id
+                if event.error is not None:
                     message = (
-                        f"Download for subject {slow_subject_id} on "
-                        f"{slow_date_dt.date()} has been running for "
-                        f"{(now - started) / 60:.0f} minutes "
-                        f"(data root: {task_data_roots[key]}). The worker may be "
-                        "blocked on the filesystem."
+                        f"Failed to fetch data for subject {subject_id} on "
+                        f"{task.date_dt.date()}: {event.error}"
                     )
                     logger.error(message)
                     log_event(
                         config_file=config_file,
                         log_level="ERROR",
-                        event="mindlamp_data_pull_date_slow",
+                        event="mindlamp_data_pull_date_failed",
                         message=message,
                         project_id=mindlamp_data_source.project_id,
                         site_id=mindlamp_data_source.site_id,
                         data_source_name=mindlamp_data_source.data_source_name,
-                        subject_id=slow_subject_id,
-                        extra={
-                            "data_date_utc": str(slow_date_dt.date()),
-                            "running_seconds": round(now - started),
-                        },
+                        subject_id=subject_id,
+                        extra={"data_date_utc": str(task.date_dt.date())},
                     )
+                else:
+                    num_new_pulls = len(event.result or [])
+                    pulls_per_subject[subject_id] += num_new_pulls
+                    total_data_pulls += num_new_pulls
 
-                stalled_seconds = now - last_progress
-                if stalled_seconds < stall_timeout_seconds:
+                remaining_dates_per_subject[subject_id] -= 1
+                if remaining_dates_per_subject[subject_id] > 0:
                     continue
 
-                stuck_descriptions = [
-                    f"{stuck_subject_id} {stuck_date_dt.date()} "
-                    f"({(now - started) / 60:.0f} min, "
-                    f"{task_data_roots[(stuck_subject_id, stuck_date_dt)]})"
-                    for (stuck_subject_id, stuck_date_dt), started in sorted(
-                        running.items(), key=lambda item: item[1]
+                num_pulls = pulls_per_subject[subject_id]
+                if num_pulls:
+                    message = (
+                        f"Fetched {num_pulls} data pulls for subject {subject_id} "
+                        f"in project {mindlamp_data_source.project_id} and site "
+                        f"{mindlamp_data_source.site_id}."
                     )
-                ]
-                message = (
-                    "MindLAMP data pull stalled: no subject-date download "
-                    f"completed in {stalled_seconds / 60:.0f} minutes for "
-                    f"{mindlamp_data_source.data_source_name}. "
-                    f"{len(running)} download(s) in flight: "
-                    f"{'; '.join(stuck_descriptions) or 'none'}. "
-                    f"{len(pending) - len(running)} subject-date(s) not started. "
-                    "Workers are likely blocked on the output filesystem "
-                    "(look for D-state threads with `ps -eLo pid,tid,stat,comm`). "
-                    "Aborting."
-                )
-                logger.error(message)
-                log_event(
-                    config_file=config_file,
-                    log_level="ERROR",
-                    event="mindlamp_data_pull_stalled",
-                    message=message,
-                    project_id=mindlamp_data_source.project_id,
-                    site_id=mindlamp_data_source.site_id,
-                    data_source_name=mindlamp_data_source.data_source_name,
-                    extra={
-                        "stalled_seconds": round(stalled_seconds),
-                        "in_flight_count": len(running),
-                        "pending_count": len(pending),
-                    },
-                )
-                raise MindLAMPPullStalledError(message)
-        except BaseException:
-            executor.shutdown(wait=False, cancel_futures=True)
+                    logger.info(message)
+                    log_event(
+                        config_file=config_file,
+                        log_level="INFO",
+                        event="mindlamp_data_pull_subject_complete",
+                        message=message,
+                        project_id=mindlamp_data_source.project_id,
+                        site_id=mindlamp_data_source.site_id,
+                        data_source_name=mindlamp_data_source.data_source_name,
+                        subject_id=subject_id,
+                    )
+        except DownloadsStalledError as e:
+            logger.error(str(e))
+            log_event(
+                config_file=config_file,
+                log_level="ERROR",
+                event="mindlamp_data_pull_stalled",
+                message=str(e),
+                project_id=mindlamp_data_source.project_id,
+                site_id=mindlamp_data_source.site_id,
+                data_source_name=mindlamp_data_source.data_source_name,
+                extra={"stuck_count": len(scheduler.stuck_downloads())},
+            )
             raise
-        executor.shutdown(wait=True)
 
     logger.info(f"Recorded {total_data_pulls} DataPulls in this run.")
     log_event(
@@ -496,6 +445,26 @@ def pull_all_data(
         data_source_name=None,
         extra={"count": total_data_pulls},
     )
+
+    if quarantined:
+        message = (
+            f"MindLAMP data pull finished with {len(quarantined)} quarantined "
+            "subject(s), whose remaining dates were skipped: "
+            + ", ".join(f"{subject_id} ({name})" for name, subject_id in quarantined)
+            + f". {len(scheduler.stuck_downloads())} download(s) still stuck."
+        )
+        logger.error(message)
+        log_event(
+            config_file=config_file,
+            log_level="ERROR",
+            event="mindlamp_data_pull_incomplete",
+            message=message,
+            project_id=project_id,
+            site_id=site_id,
+            data_source_name=None,
+            extra={"quarantined_count": len(quarantined)},
+        )
+        raise MindLAMPPullIncompleteError(message)
 
     logger.info("MindLAMP data pull process completed.")
     log_event(
@@ -548,9 +517,19 @@ if __name__ == "__main__":
         type=float,
         default=DEFAULT_STALL_TIMEOUT_MINUTES,
         help=(
-            "Minutes a subject-date download may run before it is logged as an "
-            "error; if no download completes for this long, the pull aborts "
+            "Minutes a subject-date download may run before it is abandoned and "
+            "its subject's remaining dates are skipped "
             f"(default: {DEFAULT_STALL_TIMEOUT_MINUTES})"
+        ),
+    )
+    parser.add_argument(
+        "--max-stuck-downloads",
+        type=int,
+        default=None,
+        help=(
+            "Abort once this many abandoned downloads are still stuck, which "
+            "usually means the whole output filesystem is hung "
+            "(default: 2 x --jobs)"
         ),
     )
     parser.add_argument(
@@ -623,6 +602,12 @@ if __name__ == "__main__":
 
     if args.stall_timeout <= 0:
         logger.error(f"--stall-timeout must be positive, got {args.stall_timeout}.")
+        sys.exit(1)
+
+    if args.max_stuck_downloads is not None and args.max_stuck_downloads < 1:
+        logger.error(
+            f"--max-stuck-downloads must be at least 1, got {args.max_stuck_downloads}."
+        )
         sys.exit(1)
 
     subject_ids: Optional[List[str]] = None
@@ -704,9 +689,10 @@ if __name__ == "__main__":
             force_start_date=force_start_date,
             force_end_date=force_end_date,
             stall_timeout_minutes=args.stall_timeout,
+            max_stuck_downloads=args.max_stuck_downloads,
         )
-    except MindLAMPPullStalledError:
-        # Already logged. The stuck worker threads cannot be interrupted, and a
-        # normal exit would wait on them forever, so exit without joining them.
+    except (DownloadsStalledError, MindLAMPPullIncompleteError):
+        # Already logged. Stuck worker threads cannot be interrupted, so exit
+        # without joining them.
         logging.shutdown()
         os._exit(1)  # pylint: disable=protected-access
